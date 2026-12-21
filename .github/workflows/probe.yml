@@ -1,0 +1,67 @@
+name: probe
+on:
+  push:
+    branches: [probe-cgo-isa]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Environment
+        run: |
+          grep -E '^(VERSION_ID|PRETTY_NAME)=' /etc/os-release
+          echo "ImageOS=$ImageOS ImageVersion=$ImageVersion"
+          go version; go env CGO_ENABLED
+          gcc --version | head -1
+          gcc -Q --help=target | grep -E '^\s+-march='
+      - name: Build like release.yml before/after and prepare-package.sh after
+        run: |
+          LDF="-s -w -X github.com/iswalle/getnote-cli/internal/version.Version=probe"
+          mkdir -p out/before out/after out/pkg
+          GOOS=linux GOARCH=amd64 go build -ldflags "$LDF" -o out/before/getnote .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$LDF" -o out/after/getnote .
+          bash scripts/prepare-package.sh 0.0.0-probe >/dev/null
+          cp prebuilt/linux-amd64/getnote out/pkg/getnote
+          for b in out/*/getnote; do
+            echo "== $b"; file $b | cut -d, -f1-5
+            go version -m $b | grep -E 'CGO_ENABLED|GOAMD64'
+            readelf -n $b | grep -iE 'ISA (needed|used)' || echo "   (no x86 ISA note)"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: built
+          path: out/
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: built
+          path: out
+      - name: Install qemu-user
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user >/dev/null && qemu-x86_64 --version | head -1
+      - name: Fetch official linux/amd64 binaries and the npm 1.16.0 binary
+        run: |
+          for v in 1.9.1 1.10.1 1.11.0 1.12.0 1.13.0 1.14.0 1.15.0 1.15.1 1.16.0; do
+            mkdir -p rel/$v
+            curl -fsSL https://github.com/iswalle/getnote-cli/releases/download/v$v/getnote-cli_${v}_linux_amd64.tar.gz | tar -xz -C rel/$v
+          done
+          npm pack -q @getnote/cli@1.16.0 && mkdir -p npm && tar -xzf getnote-cli-1.16.0.tgz -C npm
+          ls -l rel/*/getnote npm/package/prebuilt/linux-amd64/getnote
+      - name: Run each binary on emulated CPUs
+        run: |
+          set +e
+          chmod +x out/*/getnote rel/*/getnote npm/package/prebuilt/linux-amd64/getnote
+          for b in rel/*/getnote npm/package/prebuilt/linux-amd64/getnote out/*/getnote; do
+            cgo=$(strings -a $b | grep -m1 -oE 'CGO_ENABLED=[01]')
+            r=""
+            for cpu in Westmere Westmere Nehalem max; do
+              qemu-x86_64 -cpu $cpu $b version >/tmp/o 2>&1; rc=$?
+              r="$r $cpu=$rc"
+            done
+            echo "$b $cgo$r :: $(head -c 90 /tmp/o | tr '\n' ' ')"
+          done
